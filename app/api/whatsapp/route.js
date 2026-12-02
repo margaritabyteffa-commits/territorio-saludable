@@ -274,7 +274,8 @@ function resumenEquipo(tel, d, carrito) {
   const lugar = d.entrega === 'tienda' ? '' : `\n📍 ${d.direccion}${d.sectorNombre ? ' (' + d.sectorNombre + ')' : ''}`;
   const recibe = d.recibeNombre && d.recibeNombre !== d.nombre ? `\n📦 Recibe: ${d.recibeNombre}` : '';
   return `👤 ${d.nombre} (+${tel}) · 📱 ${d.recibeTelefono}\n🛒 ${carrito.map(nombreItem).join(', ')}\n${etiquetaEntrega(d)}${lugar}${recibe}\n📅 ${fechaBonita(d.fecha)}, ${d.hora}` +
-    (d.mensajeTarjeta ? `\n💌 Tarjeta: ${d.mensajeTarjeta}` : '') + (d.notas ? `\n📝 ${d.notas}` : '');
+    (d.mensajeTarjeta ? `\n💌 Tarjeta: ${d.mensajeTarjeta}` : '') + (d.notas ? `\n📝 ${d.notas}` : '') +
+    (d.factura ? `\n🧾 Factura electrónica: ${d.factura.razonSocial} · NIT ${d.factura.nit} · ${d.factura.correo}` : '');
 }
 
 // ---------- Aviso a producción (Marta) ----------
@@ -309,7 +310,8 @@ async function agendarEnCalendario(pedido) {
     `Nombre: ${pedido.nombre} · Celular: ${pedido.recibeTelefono}`,
     pedido.recibeNombre && pedido.recibeNombre !== pedido.nombre ? `Recibe: ${pedido.recibeNombre}` : '',
     `Total: ${formatCOP(pedido.total)}${pedido.domicilioPorConfirmar ? ' + domicilio por confirmar' : ''}`,
-    `Pago: ${lineaPagoEquipo(pedido)}`
+    `Pago: ${lineaPagoEquipo(pedido)}`,
+    pedido.factura ? `Factura electrónica: ${pedido.factura.razonSocial} · NIT ${pedido.factura.nit} · ${pedido.factura.correo} · ${pedido.factura.celular} · ${pedido.factura.direccion}` : ''
   ].filter(x => x !== '').join('\n');
   return crearEventoCalendario({
     titulo, descripcion, fecha: pedido.fecha, hora: pedido.hora,
@@ -321,7 +323,7 @@ async function agendarEnCalendario(pedido) {
 // Sesión del cliente y modo "dormido"
 // ---------------------------------------------------------------------------
 
-const sesionNueva = () => ({ paso: 'MENU', carrito: [], datos: {}, candidatos: [], productoId: null });
+const sesionNueva = () => ({ paso: 'MENU', carrito: [], datos: {}, candidatos: [], productoId: null, factura: null });
 const claveSesion = (tel) => `wa:sesion:${tel}`;
 const claveDormido = (tel) => `wa:dormido:${tel}`;
 
@@ -424,7 +426,7 @@ const PREGUNTAS = {
 
 async function pedirDatosEntrega(tel, s) {
   s.paso = 'DATOS';
-  s.datos = {};
+  s.datos = s.factura?.datos ? { factura: s.factura.datos } : {};
   const dias = diasNecesarios(s);
   const minimo = fechaMinima(s);
   const avisos = [];
@@ -829,7 +831,7 @@ async function mostrarResumen(tel, s) {
   s.paso = 'CONFIRMAR';
 
   const productos = s.carrito.map(i => `• ${nombreItem(i)} — ${i.precio ? formatCOP(i.precio) : 'precio por confirmar'}`).join('\n');
-  const extras = (d.mensajeTarjeta ? `\n*Tarjeta:* ${d.mensajeTarjeta}` : '') + (d.notas ? `\n*Notas:* ${d.notas}` : '');
+  const extras = (d.mensajeTarjeta ? `\n*Tarjeta:* ${d.mensajeTarjeta}` : '') + (d.notas ? `\n*Notas:* ${d.notas}` : '') + (d.factura ? `\n*Factura electrónica:* ${d.factura.razonSocial} (NIT ${d.factura.nit})` : '');
   const lugar = d.entrega === 'tienda'
     ? `*Entrega:* Recoge en tienda (${direccionTienda(config)})`
     : `*Entrega:* Domicilio\n*Dirección:* ${d.direccion}${d.sectorNombre ? ` _(zona ${d.sectorNombre})_` : ''}`;
@@ -988,6 +990,76 @@ async function fijarDomicilio(codigo, valor, responder) {
 // Conversación
 // ---------------------------------------------------------------------------
 
+// ---------- Factura electrónica (solo si el cliente la pide) ----------
+
+const PIDE_FACTURA = /factur/;
+const FORMULARIO_FACTURA = `Razón social:
+NIT:
+Correo electrónico:
+Celular:
+Dirección:`;
+const CAMPOS_FACTURA = { razonSocial: 'Razón social', nit: 'NIT', correo: 'Correo electrónico', celular: 'Celular', direccion: 'Dirección' };
+
+function leerFactura(texto) {
+  const datos = {};
+  // Si es la plantilla del pedido (fecha, hora, entrega, pago), no son datos de factura
+  if (/^\s*[*_]*\s*(fecha|hora|entrega|forma de pago)/im.test(texto)) return datos;
+  for (const linea of texto.split('\n')) {
+    const i = linea.indexOf(':');
+    if (i === -1) continue;
+    const e = normalizar(linea.slice(0, i));
+    const v = linea.slice(i + 1).replace(/[*_]/g, '').trim();
+    if (!v) continue;
+    if (/razon|social|empresa|nombre/.test(e)) datos.razonSocial = v;
+    else if (/nit|cedula|documento|identificacion/.test(e)) datos.nit = v;
+    else if (/correo|email|mail/.test(e)) datos.correo = v;
+    else if (/celular|telefono|cel/.test(e)) datos.celular = v;
+    else if (/direccion/.test(e)) datos.direccion = v;
+  }
+  // Correo escrito sin etiqueta
+  if (!datos.correo) { const m = texto.match(/[\w.+-]+@[\w-]+\.[\w.]+/); if (m) datos.correo = m[0]; }
+  return datos;
+}
+
+async function pedirDatosFactura(tel, s) {
+  s.factura = { ...(s.factura || {}), pendiente: true };
+  await enviarTexto(tel, `¡Claro! 🧾 Para tu *factura electrónica*, copia este mensaje, complétalo y envíalo:\n\n${FORMULARIO_FACTURA}`);
+}
+
+// Devuelve true si el mensaje fue parte del trámite de la factura
+async function manejarFactura(tel, s, texto, dormido) {
+  const t = normalizar(texto);
+  if (!s.factura?.pendiente) {
+    if (!PIDE_FACTURA.test(t)) return false;
+    await pedirDatosFactura(tel, s);
+    return true;
+  }
+  const nuevos = leerFactura(texto);
+  if (!Object.keys(nuevos).length) {
+    if (PIDE_FACTURA.test(t)) { await pedirDatosFactura(tel, s); return true; }
+    return false; // escribió otra cosa: sigue el pedido normal
+  }
+  const datos = { ...(s.factura.datos || {}), ...nuevos };
+  const faltan = Object.keys(CAMPOS_FACTURA).filter(k => !datos[k]);
+  if (faltan.length) {
+    s.factura = { pendiente: true, datos };
+    await enviarTexto(tel, `Gracias. Para la factura nos falta:\n\n${faltan.map(k => `${CAMPOS_FACTURA[k]}:`).join('\n')}`);
+    return true;
+  }
+  s.factura = { pendiente: false, datos };
+  if (s.datos) s.datos.factura = datos;
+  // Si el pedido ya existe, se le agrega la factura
+  const codigo = s.codigo || dormido?.codigo;
+  if (codigo) {
+    const pedido = await leer(`wa:pedido:${codigo}`);
+    if (pedido) { pedido.factura = datos; await guardarPedidoBot(pedido); }
+  }
+  const lineas = Object.entries(CAMPOS_FACTURA).map(([k, n]) => `${n}: ${datos[k]}`).join('\n');
+  await enviarTexto(tel, `¡Listo! ✅ Tu factura electrónica se hará con estos datos:\n\n${lineas}${s.paso && s.paso !== 'MENU' ? `\n\n${recordatorioDelPaso(s)}` : ''}`);
+  await avisarAdmin(`🧾 *Factura electrónica solicitada*${codigo ? ` (pedido ${codigo})` : ''}\nCliente: +${tel}\n\n${lineas}`);
+  return true;
+}
+
 // ---------- Preguntas frecuentes ----------
 
 const PARECE_PREGUNTA = /\?|^(que|como|cual|cuales|cuanto|cuantos|cuando|donde|por que|puedo|pueden|puede|se puede|se pueden|tienen|tiene|hay|son|es|llevan|lleva|sirve|sirven|manejan|hacen|venden|necesita|necesitan|debo|las|los)\b/;
@@ -1055,6 +1127,11 @@ async function manejarMensaje(msg) {
 
   // --- Bot dormido: después de un pedido o de pedir asesor, atiende una persona ---
   let dormido = await leer(claveDormido(tel));
+
+  // --- Factura electrónica: en cualquier momento, si el cliente la pide ---
+  if (!esImagen && texto && !msg.interactive && !(s.paso === 'DATOS' && !s.factura?.pendiente && /:\s*\S/.test(texto) && !PIDE_FACTURA.test(t))) {
+    if (await manejarFactura(tel, s, texto, dormido)) return guardarSesion();
+  }
   // Pedir desde la página despierta al bot (es un pedido nuevo)
   if (dormido && /quiero pedir:/i.test(texto)) { await borrar(claveDormido(tel)); dormido = null; if (['ESPERA_VERIFICACION'].includes(s.paso)) Object.assign(s, sesionNueva()); }
   if (dormido) {
