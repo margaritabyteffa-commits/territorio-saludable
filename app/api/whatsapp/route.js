@@ -14,6 +14,7 @@
 // (Supabase), así que se cambian desde el panel de administración.
 
 import { categoriasVisibles } from '../../../lib/categorias';
+import { preguntasDe } from '../../../lib/preguntas';
 import { leerProductos, leerAjuste, supabaseConfigurado } from '../../../lib/servidor';
 import { leer, guardar, borrar, esMensajeNuevo } from '../../../lib/sesiones';
 import {
@@ -987,6 +988,46 @@ async function fijarDomicilio(codigo, valor, responder) {
 // Conversación
 // ---------------------------------------------------------------------------
 
+// ---------- Preguntas frecuentes ----------
+
+const PARECE_PREGUNTA = /\?|^(que|como|cual|cuales|cuanto|cuantos|cuando|donde|por que|puedo|pueden|puede|se puede|se pueden|tienen|tiene|hay|son|es|llevan|lleva|sirve|sirven|manejan|hacen|venden|necesita|necesitan|debo|las|los)\b/;
+
+// Devuelve la pregunta frecuente que corresponde al mensaje, o null.
+async function buscarPreguntaFrecuente(texto, config) {
+  const t = normalizar(texto);
+  if (!t || !PARECE_PREGUNTA.test(t) && !/\?/.test(texto)) return null;
+  const lista = preguntasDe(config);
+  const puntos = lista.map(p => String(p.claves || '').split(',').map(normalizar).filter(Boolean).filter(c => t.includes(c)).length);
+  const maximo = Math.max(0, ...puntos);
+  const mejores = puntos.map((n, i) => (n === maximo ? i : -1)).filter(i => i >= 0);
+  if (maximo > 0 && mejores.length === 1) return lista[mejores[0]];
+  // Empate o sin palabras clave: la IA decide (si está disponible)
+  if (!GEMINI_API_KEY) return maximo > 0 ? lista[mejores[0]] : null;
+  const r = await preguntarGemini(`Un cliente de una pastelería sin azúcar y sin gluten escribió por WhatsApp: «${texto}»
+Estas son las preguntas frecuentes que tenemos respondidas:
+${lista.map((p, i) => `${i + 1}. ${p.pregunta}`).join('\n')}
+¿Cuál de ellas responde lo que el cliente pregunta? Responde SOLO este JSON: {"pregunta": numero | null}. Si ninguna responde exactamente su duda, responde null.`);
+  const idx = Number(r?.pregunta) - 1;
+  return lista[idx] || null;
+}
+
+// Qué recordarle al cliente después de responder, según el paso en que iba
+function recordatorioDelPaso(s) {
+  switch (s.paso) {
+    case 'DATOS': return 'Cuando quieras, seguimos con tu pedido: envíanos los datos que faltan 😊';
+    case 'CONFIRMAR': return 'Cuando quieras, confirma tu pedido con el botón *Sí, confirmar*.';
+    case 'AGREGAR_MAS': return '¿Deseas agregar otro producto? Responde *sí* o *no* para continuar.';
+    case 'ELEGIR_PRODUCTO': case 'ELEGIR_TAMANO': case 'ELEGIR_SABOR': return 'Para seguir con tu pedido, responde con el número de la lista.';
+    case 'ESPERA_PAGO': return 'Cuando hagas el pago, envíanos la foto del comprobante por aquí.';
+    case 'ESPERA_DOMICILIO': return 'En unos minutos te enviamos el valor del domicilio.';
+    default: return '¿Te gustaría hacer un pedido? Escríbenos el producto o escribe *0* para ver el menú.';
+  }
+}
+
+async function responderPregunta(tel, s, faq) {
+  await enviarTexto(tel, `${faq.respuesta}\n\n${recordatorioDelPaso(s)}`);
+}
+
 async function responderInmediata(tel, productos) {
   const hoyIso = aISO(hoyColombia(0));
   const lista = productos.filter(p => p.available !== false && diasAnticipacion(p) === 0).map(p => `• ${p.name}`);
@@ -1024,6 +1065,8 @@ async function manejarMensaje(msg) {
       return enviarTexto(tel, menuPrincipal(config));
     }
     const comprobantePendiente = esImagen && ['ESPERA_PAGO', 'ESPERA_VERIFICACION'].includes(s.paso);
+    const faqDormido = !esImagen && texto ? await buscarPreguntaFrecuente(texto, config) : null;
+    if (faqDormido) return enviarTexto(tel, `${faqDormido.respuesta}\n\n_Si quieres hacer un nuevo pedido, escribe *nuevo pedido*._`);
     if (!comprobantePendiente) {
       const contenido = texto || (esImagen ? '[envió una imagen o archivo]' : tipo === 'audio' ? '[envió un audio]' : `[${tipo}]`);
       await avisarAdmin(`💬 *Mensaje de cliente* +${tel}${dormido.codigo ? ` (pedido ${dormido.codigo})` : ''}:\n\n${contenido}\n\n_Escríbele a ese número para responderle._`);
@@ -1098,6 +1141,19 @@ async function manejarMensaje(msg) {
     return enviarTexto(tel, 'Recibimos tu imagen 📷 Si quieres hacer un pedido, escribe *0* para ver el menú.');
   }
 
+  // --- Preguntas frecuentes (en cualquier paso; no se pierde lo que ya escribió) ---
+  // No aplica a la plantilla de datos ("Etiqueta: valor") ni a respuestas con número
+  if (texto && !/^\d+$/.test(t) && !(s.paso === 'DATOS' && /:\s*\S/.test(texto)) && !(s.paso === 'MENU' && PIDE_INMEDIATA.test(t)) && !msg.interactive) {
+    const faq = await buscarPreguntaFrecuente(texto, config);
+    if (faq) { await responderPregunta(tel, s, faq); return guardarSesion(); }
+    // Pregunta que el bot no sabe, en medio del pedido (no en los datos): la responde una persona
+    if (/\?/.test(texto) && !['MENU', 'DATOS'].includes(s.paso)) {
+      await enviarTexto(tel, `¡Buena pregunta! 🙌 Una persona de nuestro equipo te responde en breve por aquí.\n\n${recordatorioDelPaso(s)}`);
+      await avisarAdmin(`❓ *Pregunta de cliente* +${tel}${s.codigo ? ` (pedido ${s.codigo})` : ''}:\n\n${texto}\n\n_El bot no tiene esta respuesta. Escríbele a ese número._`);
+      return guardarSesion();
+    }
+  }
+
   // --- Paso a paso ---
   switch (s.paso) {
     case 'MENU': {
@@ -1124,6 +1180,11 @@ async function manejarMensaje(msg) {
         await guardarSesion();
         const lista = candidatos.map((p, i) => `${i + 1}. ${p.name}`).join('\n');
         return enviarTexto(tel, `¿Cuál de estos quieres? Responde con el número:\n\n${lista}`);
+      }
+      if (/\?/.test(texto) || (PARECE_PREGUNTA.test(t) && t.split(' ').length >= 4)) {
+        await enviarTexto(tel, '¡Buena pregunta! 🙌 Una persona de nuestro equipo te responde en breve por aquí.\n\nMientras tanto, puedes escribir *0* para ver el menú.');
+        await avisarAdmin(`❓ *Pregunta de cliente* +${tel}:\n\n${texto}\n\n_El bot no tiene esta respuesta. Escríbele a ese número; si es una pregunta frecuente, agrégala en el panel (Configuración → Preguntas frecuentes)._`);
+        return;
       }
       return enviarTexto(tel, `No encontramos ese producto 🤔 Escríbelo como aparece en el catálogo, o elige una opción del menú.\n\n${menuPrincipal(config)}`);
     }

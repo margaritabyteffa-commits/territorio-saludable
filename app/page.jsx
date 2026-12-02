@@ -7,6 +7,7 @@ import {
   Copy, Instagram, Facebook, Sprout, ChevronLeft, ChevronRight
 } from 'lucide-react';
 import PanelDomicilios from './PanelDomicilios';
+import { preguntasDe } from '../lib/preguntas';
 import { CATEGORIAS_BASE, categoriasDe, estaEnCategoria, slugCategoria } from '../lib/categorias';
 
 const FALLBACK_IMG = 'https://images.unsplash.com/photo-1578985545062-69928b1d9587?w=500&auto=format&fit=crop&q=60';
@@ -262,6 +263,7 @@ export default function Page() {
   const [formAnticipo, setFormAnticipo] = useState(false);
   const [filtroCatInventario, setFiltroCatInventario] = useState('Todas');
   const [borradorCategorias, setBorradorCategorias] = useState(null);
+  const [borradorPreguntas, setBorradorPreguntas] = useState(null);
   const [nuevaCategoria, setNuevaCategoria] = useState({ nombre: '', emoji: '✨', descripcion: '' });
   const [selectedSabores, setSelectedSabores] = useState({});
 
@@ -653,7 +655,18 @@ export default function Page() {
   useEffect(() => {
     if (adminTab !== 'configuracion') return;
     setBorradorCategorias(categoriasDe(config).map(c => ({ ...c })));
+    setBorradorPreguntas(preguntasDe(config).map(p => ({ ...p })));
   }, [adminTab, config]);
+
+  const cambiarPregunta = (i, campo, valor) => setBorradorPreguntas(prev => prev.map((p, x) => x === i ? { ...p, [campo]: valor } : p));
+  const guardarPreguntas = async () => {
+    const preguntas = borradorPreguntas
+      .map(p => ({ pregunta: (p.pregunta || '').trim(), respuesta: (p.respuesta || '').trim(), claves: (p.claves || '').trim() }))
+      .filter(p => p.pregunta && p.respuesta);
+    const updated = { ...config, preguntas };
+    setConfig(updated);
+    if (await guardarAjustesServidor({ config: updated })) showToast('✓ Preguntas frecuentes guardadas');
+  };
 
   const cambiarCategoria = (i, campo, valor) => setBorradorCategorias(prev => prev.map((c, x) => x === i ? { ...c, [campo]: valor } : c));
   const moverCategoria = (i, dir) => setBorradorCategorias(prev => {
@@ -1717,6 +1730,28 @@ export default function Page() {
                 ))}
 
                 <button type="button" onClick={guardarCategorias} className="w-full py-2.5 rounded-xl bg-[#2D5A27] text-white font-bold">Guardar categorías</button>
+              </div>
+
+              <div className="bg-white rounded-3xl border border-stone-200 p-6 space-y-4 shadow-xs text-xs">
+                <h3 className="font-serif font-bold text-base text-stone-900 flex items-center gap-2">
+                  <span>❓</span>
+                  <span>Preguntas frecuentes del bot</span>
+                </h3>
+                <p className="text-stone-500">El bot responde solo estas preguntas, aunque el cliente las escriba con otras palabras, y luego le recuerda en qué paso iba su pedido. Si le preguntan algo que no está aquí, le avisa a quien aprueba los pagos para que responda una persona.</p>
+                {borradorPreguntas && borradorPreguntas.map((p, i) => (
+                  <div key={i} className="p-3 rounded-2xl border border-stone-200 space-y-2">
+                    <div className="flex gap-2 items-start">
+                      <input value={p.pregunta} onChange={(e) => cambiarPregunta(i, 'pregunta', e.target.value)} placeholder="Pregunta" className="flex-1 p-2 rounded-xl border border-stone-300 font-bold" />
+                      <button type="button" onClick={() => setBorradorPreguntas(prev => prev.filter((_, x) => x !== i))} className="p-2 rounded-lg bg-red-50 text-red-600" title="Quitar pregunta"><Trash2 size={13} /></button>
+                    </div>
+                    <textarea value={p.respuesta} onChange={(e) => cambiarPregunta(i, 'respuesta', e.target.value)} rows={4} placeholder="Respuesta que envía el bot" className="w-full p-2 rounded-xl border border-stone-200" />
+                    <input value={p.claves || ''} onChange={(e) => cambiarPregunta(i, 'claves', e.target.value)} placeholder="Palabras clave separadas por coma (ej: diabet, glucosa)" className="w-full p-2 rounded-xl border border-stone-200 text-[11px]" />
+                  </div>
+                ))}
+                <div className="flex flex-wrap gap-2">
+                  <button type="button" onClick={() => setBorradorPreguntas(prev => [...(prev || []), { pregunta: '', respuesta: '', claves: '' }])} className="px-4 py-2.5 rounded-xl bg-stone-100 text-stone-700 font-bold">➕ Agregar pregunta</button>
+                  <button type="button" onClick={guardarPreguntas} className="px-5 py-2.5 rounded-xl bg-[#2D5A27] text-white font-bold">Guardar preguntas</button>
+                </div>
               </div>
 
               <div className="bg-white rounded-3xl border border-stone-200 p-6 space-y-4 shadow-xs text-xs">
